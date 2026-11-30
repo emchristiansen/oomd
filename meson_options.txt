@@ -1,0 +1,4 @@
+option('systemd_run_path', type : 'string', value : 'systemd-run',
+       description : 'systemd-run as oomd-relief-run executes it')
+option('busctl_path', type : 'string', value : 'busctl',
+       description : 'busctl as oomd-relief-run executes it')

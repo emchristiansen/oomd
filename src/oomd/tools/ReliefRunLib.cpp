@@ -200,7 +200,7 @@ std::vector<std::string> containmentProperties(const std::string& cwd) {
 
 std::vector<std::string> startArgv(const StartRequest& request) {
   std::vector<std::string> argv{
-      "systemd-run",
+      kSystemdRun,
       "--quiet",
       "--collect",
       "--wait",

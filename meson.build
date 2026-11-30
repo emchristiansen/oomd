@@ -7,6 +7,8 @@ project('oomd', 'cpp',
   default_options : ['stdsplit=false', 'cpp_std=c++20'])
 
 cpp_args = ['-DMESON_BUILD']
+cpp_args += ['-DOOMD_SYSTEMD_RUN_PATH="' + get_option('systemd_run_path') + '"',
+             '-DOOMD_BUSCTL_PATH="' + get_option('busctl_path') + '"']
 
 inc = include_directories('src')
 

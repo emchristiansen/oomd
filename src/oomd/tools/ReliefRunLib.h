@@ -44,8 +44,9 @@ inline constexpr auto kAdmissionXattr = "trusted.emergency_relief";
  * or argument that selects another file.
  */
 inline constexpr auto kPolicyPath = "/etc/emergency-relief/policy.json";
-// Pinned to the system's busctl by the package
-inline constexpr auto kBusctl = "busctl";
+// Absolute paths when the build sets systemd_run_path and busctl_path
+inline constexpr auto kSystemdRun = OOMD_SYSTEMD_RUN_PATH;
+inline constexpr auto kBusctl = OOMD_BUSCTL_PATH;
 
 /*
  * The cgroup v2 path (relative to the cgroup2 root, starting with "/") from
