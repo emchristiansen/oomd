@@ -17,7 +17,9 @@
 
 #include "oomd/plugins/BaseKillPlugin.h"
 
+#include <dirent.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -173,6 +175,12 @@ int BaseKillPlugin::init(
     }
     if (recursive_) {
       OLOG << "bound_cgroup_kill is incompatible with recursive";
+      return 1;
+    }
+    // The bound scope must be exactly the `cgroup` patterns, so that a fresh
+    // process can inventory every object an earlier kill may have marked.
+    if (!ruleset_cgroups_.empty()) {
+      OLOG << "bound_cgroup_kill is incompatible with ruleset_cgroup";
       return 1;
     }
     if (alwaysContinue_) {
@@ -1190,6 +1198,49 @@ std::optional<std::string> BaseKillPlugin::boundSelectionBlock(
     lastBoundKill_ = std::nullopt;
   }
 
+  // A fresh process knows a kill by an earlier one only through the marker on
+  // the killed object, so it must see every object its scope names, not only
+  // those that yielded a context: context construction silently drops a
+  // cgroup it cannot open. An object that cannot be listed, opened or read is
+  // unknown and blocks; only a path that no longer exists counts as removed.
+  auto inventory = boundScopeInventory();
+  if (!inventory) {
+    return std::string("cannot list the bound scope completely: ") +
+        inventory.error().what() +
+        "; a kill by a previous oomd may be unresolved";
+  }
+  for (const auto& entry : *inventory) {
+    if (!entry.fd) {
+      return "cannot open " + entry.path.relativePath() + ": " +
+          entry.fd.error().what() +
+          "; it is not shown removed, so a kill by a previous oomd may be"
+          " unresolved";
+    }
+    auto marker = getBoundMarker(*entry.fd);
+    if (!marker) {
+      return "cannot read bound-kill marker on " + entry.path.relativePath() +
+          ": " + marker.error().what();
+    }
+    if (!marker->has_value()) {
+      continue;
+    }
+    auto ino = entry.fd->inode();
+    const auto obs =
+        observeObject(&*entry.fd, entry.path, ino ? *ino : CgroupContext::Id{0});
+    if (!settled(obs.disposition)) {
+      std::string who = "admission unreadable";
+      if (auto record = readAdmissionRecord(*entry.fd);
+          record && record->has_value()) {
+        if (auto admission = BoundKill::parseAdmission(**record)) {
+          who = BoundKill::describe(*admission);
+        }
+      }
+      return "previously killed " + entry.path.relativePath() + " (uuid " +
+          **marker + ", " + who + ") is " + toString(obs.disposition) +
+          (obs.detail.empty() ? std::string() : " (" + obs.detail + ")");
+    }
+  }
+
   // A marked tree was killed earlier, possibly by a previous oomd process. It
   // blocks new victims until settled, exactly like the in-memory record.
   for (const CgroupContext& candidate : candidates) {
@@ -1218,6 +1269,137 @@ std::optional<std::string> BaseKillPlugin::boundSelectionBlock(
     }
   }
   return std::nullopt;
+}
+
+struct ::dirent* BaseKillPlugin::boundReadDirEntry(DIR* dir) const {
+  return ::readdir(dir);
+}
+
+SystemMaybe<std::optional<std::vector<std::string>>>
+BaseKillPlugin::boundListMatching(
+    const std::string& dir,
+    const std::string& part) const {
+  // Errors must keep their origin. Only ENOENT or ENOTDIR from opening the
+  // parent itself shows that the parent is absent (nullopt). Once the parent
+  // is open, any failure to read its entries leaves the listing incomplete
+  // and fails. Entries whose names do not match are not inspected. A matching
+  // entry whose type must be looked up and that vanished meanwhile makes the
+  // pass unstable, so the parent is listed again; only a pass that completes
+  // cleanly is an inventory.
+  for (int attempt = 0; attempt < kBoundListAttempts; ++attempt) {
+    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+      const int err = errno;
+      if (err == ENOENT || err == ENOTDIR) {
+        return std::optional<std::vector<std::string>>{};
+      }
+      return SYSTEM_ERROR(err, "cannot open ", dir);
+    }
+    DIR* d = ::fdopendir(fd);
+    if (d == nullptr) {
+      const int err = errno;
+      ::close(fd);
+      return SYSTEM_ERROR(err, "cannot open ", dir);
+    }
+    OOMD_SCOPE_EXIT {
+      ::closedir(d);
+    };
+    std::vector<std::string> names;
+    bool unstable = false;
+    while (true) {
+      errno = 0;
+      struct ::dirent* ent = boundReadDirEntry(d);
+      if (ent == nullptr) {
+        if (errno != 0) {
+          return SYSTEM_ERROR(errno, "cannot list ", dir, " completely");
+        }
+        break;
+      }
+      const std::string_view name{ent->d_name};
+      if (name == "." || name == "..") {
+        continue;
+      }
+      if (::fnmatch(part.c_str(), ent->d_name, FNM_PERIOD) != 0) {
+        continue;
+      }
+      bool isDir = ent->d_type == DT_DIR;
+      if (ent->d_type == DT_UNKNOWN) {
+        struct ::stat buf;
+        if (::fstatat(::dirfd(d), ent->d_name, &buf, AT_SYMLINK_NOFOLLOW) !=
+            0) {
+          const int err = errno;
+          if (err == ENOENT) {
+            unstable = true;
+            break;
+          }
+          return SYSTEM_ERROR(err, "cannot inspect ", dir, "/", ent->d_name);
+        }
+        isDir = S_ISDIR(buf.st_mode);
+      }
+      if (isDir) {
+        names.emplace_back(ent->d_name);
+      }
+    }
+    if (!unstable) {
+      return std::optional<std::vector<std::string>>{std::move(names)};
+    }
+  }
+  return SYSTEM_ERROR(
+      EAGAIN, "entries of ", dir, " kept vanishing while it was listed ",
+      kBoundListAttempts, " times");
+}
+
+SystemMaybe<std::vector<BaseKillPlugin::BoundScopeEntry>>
+BaseKillPlugin::boundScopeInventory() const {
+  std::vector<BoundScopeEntry> out;
+  for (const auto& pattern : cgroups_) {
+    // Expand one component at a time. A wildcard component is matched against
+    // a complete, error-checked listing of its parent; a listing that fails
+    // for any reason but the parent's absence fails the inventory.
+    std::vector<std::string> prefixes{""};
+    for (const auto& part : pattern.relativePathParts()) {
+      if (part.find_first_of("{}\\") != std::string::npos) {
+        return SYSTEM_ERROR(
+            EINVAL, "unsupported cgroup pattern ", pattern.relativePath());
+      }
+      std::vector<std::string> next;
+      if (part.find_first_of("*?[") == std::string::npos) {
+        for (const auto& prefix : prefixes) {
+          next.push_back(prefix.empty() ? part : prefix + "/" + part);
+        }
+      } else {
+        for (const auto& prefix : prefixes) {
+          const std::string dir =
+              CgroupPath(pattern.cgroupFs(), prefix).absolutePath();
+          auto names = boundListMatching(dir, part);
+          if (!names) {
+            return SYSTEM_ERROR(names.error().code().value(), names.error().what());
+          }
+          // Only opening the parent itself can show that it is absent.
+          if (!names->has_value()) {
+            continue;
+          }
+          for (const auto& name : **names) {
+            next.push_back(prefix.empty() ? name : prefix + "/" + name);
+          }
+        }
+      }
+      prefixes = std::move(next);
+    }
+    for (const auto& rel : prefixes) {
+      CgroupPath path(pattern.cgroupFs(), rel);
+      auto fd = Fs::DirFd::open(path.absolutePath());
+      if (!fd) {
+        const int err = fd.error().code().value();
+        // Gone, or not a directory (so not a cgroup): nothing to observe
+        if (err == ENOENT || err == ENOTDIR) {
+          continue;
+        }
+      }
+      out.push_back(BoundScopeEntry{std::move(path), std::move(fd)});
+    }
+  }
+  return out;
 }
 
 std::optional<std::string> BaseKillPlugin::boundEligibilityRefusal(

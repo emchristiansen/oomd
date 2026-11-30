@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <dirent.h>
+
 #include <sys/types.h>
 
 #include <chrono>
@@ -238,6 +240,11 @@ class BaseKillPlugin : public Engine::BasePlugin {
   // systemd's invocation id xattr (trusted, else user); nullopt when absent
   virtual SystemMaybe<std::optional<std::string>> readInvocationId(
       const Fs::DirFd& dirfd);
+  // One entry of the bound scope listing (readdir); for tests to inject
+  // listing errors and entries that vanish while being listed.
+  virtual struct ::dirent* boundReadDirEntry(DIR* dir) const;
+  // A listing whose matching entries keep vanishing is retried this often
+  static constexpr int kBoundListAttempts{3};
 
   // A killed tree is observed at least this long before another victim
   static constexpr std::chrono::seconds kBoundMinObservation{15};
@@ -376,6 +383,23 @@ class BaseKillPlugin : public Engine::BasePlugin {
       const CgroupPath& path,
       CgroupContext::Id id);
   BoundDisposition observeBoundKill();
+
+  // One directory that the configured cgroup patterns name: opened, or why
+  // it could not be opened. A path that no longer exists is not listed.
+  struct BoundScopeEntry {
+    CgroupPath path;
+    SystemMaybe<Fs::DirFd> fd;
+  };
+  // Every directory the configured cgroup patterns name now, found without
+  // skipping any entry it cannot read (unlike glob, which drops it), or why
+  // the scope could not be listed completely.
+  SystemMaybe<std::vector<BoundScopeEntry>> boundScopeInventory() const;
+  // The names of the directories in @param dir matching the component
+  // @param part, from a listing that completed without error; nullopt only
+  // when opening @param dir itself shows it absent.
+  SystemMaybe<std::optional<std::vector<std::string>>> boundListMatching(
+      const std::string& dir,
+      const std::string& part) const;
 
   /*
    * Returns why no new victim may be selected now, or nullopt. Clears the

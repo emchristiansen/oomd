@@ -21,6 +21,8 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -38,6 +40,7 @@
 #include "oomd/plugins/KillMemoryGrowth.h"
 #include "oomd/util/Fixture.h"
 #include "oomd/util/Fs.h"
+#include "oomd/util/ScopeGuard.h"
 #include "oomd/util/TestHelper.h"
 
 using namespace Oomd;
@@ -148,6 +151,52 @@ class BoundKillMock : public BaseKillPlugin {
   bool markerReadFails{false};
   bool markerWriteFails{false};
   std::vector<int> signalledPids;
+
+  // Bound scope listing faults, applied to the entries the real readdir
+  // returns. Removal is real (unlinkat), so the following fstatat really
+  // fails with ENOENT.
+  struct ::dirent* boundReadDirEntry(DIR* dir) const override {
+    struct ::dirent* ent = ::readdir(dir);
+    if (ent == nullptr) {
+      return ent;
+    }
+    const std::string name = ent->d_name;
+    ++listedEntries;
+    if (listFailsAt && name == *listFailsAt) {
+      errno = listErrno;
+      return nullptr;
+    }
+    if (unknownType.contains(name) || name.starts_with(vanishPrefix)) {
+      ent->d_type = DT_UNKNOWN;
+    }
+    if (vanishOnce.contains(name)) {
+      vanishOnce.erase(name);
+      struct ::stat buf;
+      const bool isDir =
+          ::fstatat(::dirfd(dir), name.c_str(), &buf, AT_SYMLINK_NOFOLLOW) ==
+              0 &&
+          S_ISDIR(buf.st_mode);
+      EXPECT_EQ(::unlinkat(::dirfd(dir), name.c_str(), isDir ? AT_REMOVEDIR : 0), 0)
+          << name;
+      ++vanished;
+    }
+    // A fresh matching entry replaces each one that vanishes, forever
+    if (!vanishPrefix.empty() && name.starts_with(vanishPrefix)) {
+      EXPECT_EQ(::unlinkat(::dirfd(dir), name.c_str(), AT_REMOVEDIR), 0);
+      const std::string next =
+          vanishPrefix + std::to_string(++vanished) + ".service";
+      EXPECT_EQ(::mkdirat(::dirfd(dir), next.c_str(), 0755), 0);
+    }
+    return ent;
+  }
+  mutable std::optional<std::string> listFailsAt;
+  mutable int listErrno{ENOENT};
+  mutable std::unordered_set<std::string> unknownType;
+  mutable std::unordered_set<std::string> vanishOnce;
+  mutable std::string vanishPrefix;
+  mutable int vanished{0};
+  mutable int listedEntries{0};
+  static constexpr int kListAttempts = BaseKillPlugin::kBoundListAttempts;
 };
 
 using BoundKillMemoryGrowth = KillMemoryGrowth<BoundKillMock>;
@@ -845,6 +894,213 @@ TEST_F(BoundKillTest, MarkerSurvivesRestartAndBlocksUntilSettled) {
   EXPECT_EQ(killFile("small.service"), "1");
   // The marked tree itself is never selected again.
   EXPECT_EQ(killFile("big.service"), "1");
+}
+
+// A fresh oomd that cannot open a tree an earlier oomd killed, still
+// populated and marked: context construction drops that tree, but it must
+// still block every new victim, past the startup interval, until it is seen
+// settled.
+TEST_F(BoundKillTest, UnopenableMarkedTreeBlocksAfterRestart) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root opens a mode-0 directory";
+  }
+  materialize({workload("big.service"), workload("small.service")});
+  auto first = makePlugin({"big.service", "small.service"});
+  tick({{"big.service", 600}, {"small.service", 200}});
+  ASSERT_EQ(first->run(ctx_), Engine::PluginRet::STOP);
+  ASSERT_EQ(killFile("big.service"), "1");
+
+  auto restarted = makePlugin({"big.service", "small.service"});
+  restarted->markers = first->markers;
+  const auto big = slice() + "/big.service";
+  ASSERT_EQ(::chmod(big.c_str(), 0), 0);
+  {
+    OOMD_SCOPE_EXIT {
+      ::chmod(big.c_str(), 0755);
+    };
+    tick({{"small.service", 200}});
+    EXPECT_EQ(restarted->run(ctx_), Engine::PluginRet::CONTINUE);
+    restarted->now += seconds(60);
+    tick({{"small.service", 200}});
+    EXPECT_EQ(restarted->run(ctx_), Engine::PluginRet::CONTINUE);
+  }
+  EXPECT_EQ(killFile("small.service"), "");
+
+  // Readable again but still populated: its marker blocks.
+  tick({{"big.service", 600}, {"small.service", 200}});
+  EXPECT_EQ(restarted->run(ctx_), Engine::PluginRet::CONTINUE);
+  EXPECT_EQ(killFile("small.service"), "");
+
+  setEmptyReleased("big.service");
+  tick({{"big.service", 0}, {"small.service", 200}});
+  EXPECT_EQ(restarted->run(ctx_), Engine::PluginRet::STOP);
+  EXPECT_EQ(killFile("small.service"), "1");
+}
+
+// Removal is proven by absence: a removed marked tree releases selection.
+TEST_F(BoundKillTest, RemovedMarkedTreeReleasesAfterRestart) {
+  materialize({workload("big.service"), workload("small.service")});
+  auto first = makePlugin({"big.service", "small.service"});
+  tick({{"big.service", 600}, {"small.service", 200}});
+  ASSERT_EQ(first->run(ctx_), Engine::PluginRet::STOP);
+
+  auto restarted = makePlugin({"big.service", "small.service"});
+  restarted->markers = first->markers;
+  F::rmrChecked(slice() + "/big.service");
+  tick({{"small.service", 200}});
+  EXPECT_EQ(restarted->run(ctx_), Engine::PluginRet::STOP);
+  EXPECT_EQ(killFile("small.service"), "1");
+}
+
+// Whether an unopenable tree carries a marker cannot be read, so it is
+// unknown even when no kill is remembered.
+TEST_F(BoundKillTest, UnopenableTreeInScopeIsUnknown) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root opens a mode-0 directory";
+  }
+  materialize({workload("job.service"), workload("other.service")});
+  auto plugin = makePlugin({"job.service", "other.service"});
+  const auto other = slice() + "/other.service";
+  ASSERT_EQ(::chmod(other.c_str(), 0), 0);
+  {
+    OOMD_SCOPE_EXIT {
+      ::chmod(other.c_str(), 0755);
+    };
+    tick({{"job.service", 500}});
+    EXPECT_EQ(plugin->run(ctx_), Engine::PluginRet::CONTINUE);
+  }
+  EXPECT_EQ(killFile("job.service"), "");
+  tick({{"job.service", 500}, {"other.service", 100}});
+  EXPECT_EQ(plugin->run(ctx_), Engine::PluginRet::STOP);
+  EXPECT_EQ(killFile("job.service"), "1");
+}
+
+// A scope that cannot be listed is not an empty scope.
+TEST_F(BoundKillTest, UnlistableScopeSelectsNothing) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root lists a mode-0300 directory";
+  }
+  materialize({workload("job.service")});
+  auto plugin = makePlugin({"job.service"});
+  ASSERT_EQ(::chmod(slice().c_str(), 0300), 0);
+  {
+    OOMD_SCOPE_EXIT {
+      ::chmod(slice().c_str(), 0755);
+    };
+    tick({{"job.service", 500}});
+    EXPECT_EQ(plugin->run(ctx_), Engine::PluginRet::CONTINUE);
+  }
+  EXPECT_EQ(killFile("job.service"), "");
+}
+
+// An unrelated scope entry that vanishes while the
+// scope is listed (real unlink, then the real lookup fails with ENOENT) is not
+// removal of the scope. The unopenable marked tree must still block.
+TEST_F(BoundKillTest, VanishingChildDoesNotHideUnopenableMarkedTree) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root opens a mode-0 directory";
+  }
+  materialize({workload("big.service"), workload("small.service")});
+  auto first = makePlugin({"big.service", "small.service"});
+  tick({{"big.service", 600}, {"small.service", 200}});
+  ASSERT_EQ(first->run(ctx_), Engine::PluginRet::STOP);
+
+  auto restarted = makePlugin({"big.service", "small.service"});
+  restarted->markers = first->markers;
+  restarted->unknownType = {"pids.current"};
+  restarted->vanishOnce = {"pids.current"};
+  restarted->now += seconds(60);
+  const auto big = slice() + "/big.service";
+  ASSERT_EQ(::chmod(big.c_str(), 0), 0);
+  {
+    OOMD_SCOPE_EXIT {
+      ::chmod(big.c_str(), 0755);
+    };
+    tick({{"small.service", 200}});
+    EXPECT_EQ(restarted->run(ctx_), Engine::PluginRet::CONTINUE);
+  }
+  EXPECT_EQ(restarted->vanished, 1);
+  EXPECT_NE(::access((slice() + "/pids.current").c_str(), F_OK), 0);
+  EXPECT_EQ(killFile("small.service"), "");
+}
+
+// A matching entry that vanished during a pass makes that pass incomplete;
+// the scope is listed again and selection proceeds on a clean pass.
+TEST_F(BoundKillTest, VanishedMatchingEntryIsRelisted) {
+  materialize(
+      {workload("job.service"), F::makeDir("transient.service", {})});
+  auto plugin = makePlugin({"job.service"});
+  plugin->unknownType = {"transient.service"};
+  plugin->vanishOnce = {"transient.service"};
+  tick({{"job.service", 500}});
+  EXPECT_EQ(plugin->run(ctx_), Engine::PluginRet::STOP);
+  EXPECT_EQ(plugin->vanished, 1);
+  EXPECT_EQ(killFile("job.service"), "1");
+}
+
+// A scope whose matching entries never stop vanishing is never complete.
+TEST_F(BoundKillTest, PersistentlyVanishingEntriesBlock) {
+  materialize({workload("job.service"), F::makeDir("gone0.service", {})});
+  auto plugin = makePlugin({"job.service"});
+  plugin->vanishPrefix = "gone";
+  tick({{"job.service", 500}});
+  EXPECT_EQ(plugin->run(ctx_), Engine::PluginRet::CONTINUE);
+  EXPECT_EQ(plugin->vanished, BoundKillMock::kListAttempts);
+  EXPECT_EQ(killFile("job.service"), "");
+}
+
+// A read error in the middle of listing an existing scope, ENOENT included,
+// leaves the scope unknown; it does not show the scope removed.
+TEST_F(BoundKillTest, ListingErrorMidScopeBlocks) {
+  for (int err : {ENOENT, EIO}) {
+    materialize({workload("job.service"), workload("other.service")});
+    auto plugin = makePlugin({"job.service", "other.service"});
+    plugin->listFailsAt = "other.service";
+    plugin->listErrno = err;
+    tick({{"job.service", 500}, {"other.service", 100}});
+    EXPECT_EQ(plugin->run(ctx_), Engine::PluginRet::CONTINUE) << err;
+    EXPECT_EQ(killFile("job.service"), "") << err;
+    EXPECT_EQ(killFile("other.service"), "") << err;
+    F::rmrChecked(slice());
+  }
+}
+
+// A matching entry of unknown type is looked up: a marked, populated tree
+// behind DT_UNKNOWN still blocks.
+TEST_F(BoundKillTest, UnknownTypeEntryIsInspected) {
+  materialize({workload("big.service"), workload("small.service")});
+  auto first = makePlugin({"big.service", "small.service"});
+  tick({{"big.service", 600}, {"small.service", 200}});
+  ASSERT_EQ(first->run(ctx_), Engine::PluginRet::STOP);
+  auto restarted = makePlugin({"big.service", "small.service"});
+  restarted->markers = first->markers;
+  restarted->unknownType = {"big.service", "small.service"};
+  tick({{"big.service", 600}, {"small.service", 200}});
+  EXPECT_EQ(restarted->run(ctx_), Engine::PluginRet::CONTINUE);
+  EXPECT_EQ(killFile("small.service"), "");
+}
+
+// Genuine absence of a pattern's parent, shown by opening it, releases: the
+// other pattern's eligible tree is selected.
+TEST_F(BoundKillTest, AbsentParentOfAnotherPatternIsEmpty) {
+  materialize({workload("job.service")});
+  auto plugin =
+      makePlugin({"job.service"}, {{"cgroup", "relief.slice/*,absent.slice/*"}});
+  tick({{"job.service", 500}});
+  EXPECT_EQ(plugin->run(ctx_), Engine::PluginRet::STOP);
+  EXPECT_EQ(killFile("job.service"), "1");
+}
+
+TEST_F(BoundKillTest, RulesetCgroupScopeIsRefused) {
+  auto plugin = std::make_shared<BoundKillMemoryGrowth>();
+  Engine::PluginArgs args{
+      {"cgroup", "relief.slice/*"},
+      {"ruleset_cgroup", "*"},
+      {"bound_cgroup_kill", "true"},
+      {"bound_admission_xattr", "trusted.emergency_relief"},
+      {"post_action_delay", "15"}};
+  const PluginConstructionContext context(tempdir_);
+  EXPECT_EQ(plugin->init(std::move(args), context), 1);
 }
 
 TEST_F(BoundKillTest, UnreadableMarkerBlocksSelection) {
