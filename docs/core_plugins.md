@@ -294,6 +294,11 @@ Always returns CONTINUE.
     kernelkill=false (optional)
     reap_memory=true (optional)
     log_kmemalloc_prekill=false (optional)
+    bound_cgroup_kill=false (optional)
+    bound_admission_xattr (required with bound_cgroup_kill)
+    bound_owner_uids (optional)
+    bound_detectorgroup_classes (optional, with bound_cgroup_kill)
+    dry_detectorgroups (optional)
 
 ### Description
 
@@ -357,6 +362,115 @@ and uses `cgroup.kill` instead of sending signals to each process.
 See [process_mrelease](https://lwn.net/Articles/864184/) for details.
 `log_kmemalloc_prekill=true` logs `/tmp/oomd_kmemalloc_profiler` after a
 successful kill or dry-mode selection.
+
+`bound_cgroup_kill=true` kills each selected cgroup as one whole tree by
+writing its `cgroup.kill` through the directory descriptor opened when the
+cgroup was selected. It never freezes the tree and never signals, opens or
+reaps numeric PIDs (`reap_memory` has no effect), so a recreated cgroup or a
+reused PID cannot be reached. It requires
+`kernelkill=false`, `recursive=false`, `always_continue=false`,
+a `trusted.*` `bound_admission_xattr` and, if given, `post_action_delay` of
+at least 15.
+
+A tree is eligible only if all of these hold:
+
+- its cgroup is a systemd `.service` with no child cgroups, owned by root
+  and so not delegated: its unprivileged tasks cannot subdivide it, move
+  other tasks into it or leave it, so its membership cannot change after it
+  is inspected. (A `.scope` or a delegated tree is never eligible.) The
+  walk also refuses a descendant named like a unit, a foreign owner, or more
+  than 4096 cgroups or 32 levels;
+- it carries an admission record in the `bound_admission_xattr` xattr, which
+  must be a `trusted.*` name (only root can write one), written by the
+  launcher that enrolled it:
+
+      v2 cgroup_id=<inode> uid=<uid> invocation=<32 hex digits> owner=<ref>
+         class=<general|io-producer> policy=<store hash> profile=<name>
+
+  (one line). `cgroup_id` must be this cgroup object's inode; `uid` is the
+  uid its tasks run as; `owner` names who is accountable for the interrupted
+  work; `class` and `profile` name the qualified profile the launcher's root
+  step matched, and `policy` the policy that defined it. Any malformed,
+  missing, duplicated or unknown field, including an unknown class, makes
+  the record invalid and the tree ineligible. The
+  unit's invocation id as systemd recorded it on the cgroup
+  (`trusted.invocation_id` or `user.invocation_id`) must exist and equal
+  `invocation`;
+- `uid` is in `bound_owner_uids`, if that comma-separated list is given;
+- if the detector group that fired is mapped by
+  `bound_detectorgroup_classes`, `class` is the mapped class;
+- it has not been killed before.
+
+Ineligible trees are excluded before ranking, so they cannot change which
+eligible tree is ranked worst, and are never split or widened. The checks are
+repeated on the descriptor after ranking and again immediately before the
+write; a tree that fails them, or whose population cannot be read, is
+refused. The kill, observation, unresolved and settled log lines name the
+admitted owner, cgroup id, task uid and invocation, so the interrupted work
+stays attributable after systemd removes the unit and its cgroup.
+
+`oomd-relief-run` is the launcher for this class. It runs one terminal job
+as a contained transient service, with these properties:
+- no socket to another process: `socket()` is limited to the kernel crypto
+  family, and io_uring is refused;
+- only the native system-call ABI;
+- its own PID namespace, whose PID 1 is the launcher's minimal `--init`
+  (the job is its child), with only its own processes in /proc;
+- a private network and IPC, only standard pseudo devices and terminals,
+  no shared memory or queues, and read-only kernel tunables;
+- no new privileges;
+- writes only to its working directory and a private /tmp and /var/tmp.
+The job's standard streams are a pseudo-terminal or pipes relayed by the
+launcher, never the caller's descriptors. So the job cannot ask a service
+manager or another broker to start work outside its cgroup. Each relayed
+direction is copied independently, so one stalled stream (a job that writes
+before it reads, or an unread output) does not stop the others. If a relayed
+stream fails (a read or write error, such as a full disk; not a reader
+closing its end), the launcher reports it and exits nonzero.
+
+The launcher admits the job from a root `ExecStartPre=+` step only when the
+job the manager will execute (the arguments after `--init --` in the
+unit's `ExecStart`, read from systemd) and its working directory are exactly the path, argument vector and
+directory of a qualified profile in the fixed root policy
+`/etc/emergency-relief/policy.json`. The profile's class (`general` or
+`io-producer`) goes into the admission. A job matching no profile is not
+admitted: it runs, contained, and is never selected. A missing policy, a
+policy that is not a root-owned file in the Nix store, or an invalid one
+admits nothing.
+
+Before writing `cgroup.kill` the plugin sets `trusted.oomd_bound_kill` to the
+kill UUID and refuses the kill if it cannot. If the write fails the marker is
+removed. The marker is otherwise permanent, so a marked tree is never selected
+again, including by a restarted oomd.
+
+After a kill, the plugin keeps a descriptor of the killed cgroup and observes
+that object, not its path, every interval. It logs the disposition, the
+object's `memory.current` and the host's full memory and io pressure. The
+disposition is one of: removed (its control files are gone with `ENOENT` or
+`ENODEV` and its path no longer names it), tasks gone with nothing charged,
+tasks gone with memory still charged, still populated, or unknown. No other
+tree is selected until at least 15 seconds after the kill and until the
+killed tree is removed or has neither tasks nor charge. A tree that is still
+populated, still charged or unknown 30 seconds after the kill is logged as
+unresolved. The kill is not retried. The same rule applies to a marked tree
+found after a restart, and for 15 seconds after it starts the plugin selects
+nothing, since a kill by a previous process may still be under observation.
+
+`bound_detectorgroup_classes` is a comma-separated list of
+`<detector group>:<class>` entries; the only class that may be required is
+`io-producer`, and an unknown class or a malformed entry fails the
+configuration. When the detector group that fired the ruleset is mapped, only
+trees of that class are eligible for that run; they are ranked by the plugin's
+usual ordering among themselves, and if there is none nothing is selected. A
+group that is not mapped considers every eligible tree, as before. A ruleset
+records the first of its detector groups that fired, so when several fire in
+one interval the earliest declared group decides the population; there is
+still one action and one kill at a time.
+
+`dry_detectorgroups` is a comma-separated list of detector group names. When
+the detector group that fired the ruleset is listed, the plugin acts as if
+`dry=true` for that run. This keeps a trigger whose relief is not yet
+qualified observation-only while other triggers act.
 
 ## kill_by_swap_usage
 

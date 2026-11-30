@@ -30,6 +30,7 @@ namespace Oomd {
 
 template <typename Base>
 void KillIOCost<Base>::prerun(OomdContext& ctx) {
+  Base::prerun(ctx);
   // Make sure temporal counters be available when run() is invoked
   Base::prerunOnCgroups(
       ctx, [](const auto& cgroup_ctx) { cgroup_ctx.io_cost_rate(); });

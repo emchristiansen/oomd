@@ -17,14 +17,23 @@
 
 #pragma once
 
+#include <sys/types.h>
+
+#include <chrono>
 #include <memory>
 #include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <variant>
 #include <vector>
 #include "oomd/CgroupContext.h"
 #include "oomd/OomdContext.h"
 #include "oomd/engine/BasePlugin.h"
 #include "oomd/engine/PrekillHook.h"
 #include "oomd/include/CgroupPath.h"
+#include "oomd/plugins/BoundCgroupKill.h"
 #include "oomd/util/SystemMaybe.h"
 
 namespace Oomd {
@@ -46,6 +55,13 @@ class BaseKillPlugin : public Engine::BasePlugin {
       const PluginConstructionContext& context) override;
 
   Engine::PluginRet run(OomdContext& ctx) override;
+
+  /*
+   * With `bound_cgroup_kill`, logs the observed disposition of the last kill
+   * on every interval, whether or not a detector fires. Plugins that override
+   * prerun() must call this as well.
+   */
+  void prerun(OomdContext& ctx) override;
 
   /*
    * Runs @param fn on every cgroup in cgroups_ and their descendants
@@ -201,6 +217,33 @@ class BaseKillPlugin : public Engine::BasePlugin {
   // Returns the number of processes reaped
   virtual int reapCgroupRecursively(const CgroupContext& target);
 
+  /*
+   * `bound_cgroup_kill` override points, for tests to control the clock and
+   * to stand in for trusted xattrs, which need root.
+   */
+  virtual std::chrono::steady_clock::time_point boundNow() const;
+  // The uid that must own an eligible tree's cgroup: root
+  virtual uid_t boundCustodianUid() const;
+  // nullopt when the tree carries no bound-kill marker
+  virtual SystemMaybe<std::optional<std::string>> getBoundMarker(
+      const Fs::DirFd& dirfd);
+  // Must fail if the marker already exists
+  virtual SystemMaybe<Unit> setBoundMarker(
+      const Fs::DirFd& dirfd,
+      const std::string& killUuid);
+  virtual SystemMaybe<Unit> clearBoundMarker(const Fs::DirFd& dirfd);
+  // The configured admission xattr; nullopt when absent
+  virtual SystemMaybe<std::optional<std::string>> readAdmissionRecord(
+      const Fs::DirFd& dirfd);
+  // systemd's invocation id xattr (trusted, else user); nullopt when absent
+  virtual SystemMaybe<std::optional<std::string>> readInvocationId(
+      const Fs::DirFd& dirfd);
+
+  // A killed tree is observed at least this long before another victim
+  static constexpr std::chrono::seconds kBoundMinObservation{15};
+  // A killed tree still populated after this long is reported unresolved
+  static constexpr std::chrono::seconds kBoundUnresolvedReport{30};
+
  private:
   enum class KillResult {
     SUCCESS,
@@ -269,6 +312,90 @@ class BaseKillPlugin : public Engine::BasePlugin {
   bool kernelKill_{false};
   bool reapMemory_{true};
   bool logKmemallocPrekill_{false};
+  bool boundCgroupKill_{false};
+  std::unordered_set<uid_t> boundOwnerUids_;
+  std::string boundAdmissionXattr_;
+  // Detector groups for which this action only logs what it would kill
+  std::unordered_set<std::string> dryDetectorGroups_;
+  // dry_, or the firing detector group is in dryDetectorGroups_
+  bool dryThisRun_{false};
+  // Detector groups that consider only admitted trees of one work class
+  // (bound mode); other groups consider every admitted tree.
+  std::unordered_map<std::string, BoundKill::WorkClass>
+      boundDetectorGroupClasses_;
+  // The firing detector group and its required class, if it is mapped
+  std::optional<std::pair<std::string, BoundKill::WorkClass>>
+      requiredClassThisRun_;
+  // Before kBoundMinObservation has passed since init, a kill made by a
+  // previous oomd process may still be within its observation interval.
+  std::chrono::steady_clock::time_point boundInitAt_{};
+
+  // The last tree killed in bound mode, kept until its disposition is known.
+  // fd keeps the killed object itself, so it is observed even if renamed and
+  // never confused with a later cgroup at the same path.
+  struct BoundKillRecord {
+    std::optional<Fs::DirFd> fd;
+    CgroupPath path;
+    CgroupContext::Id id;
+    KillUuid killUuid;
+    std::chrono::steady_clock::time_point requestedAt;
+    // The validated admission of the killed tree: who to tell, after systemd
+    // removes the cgroup and its xattrs
+    BoundKill::Admission admission;
+    bool unresolvedReported{false};
+  };
+  // Set by boundKillCgroup when it writes cgroup.kill, for the record
+  std::optional<BoundKill::Admission> boundActuated_{std::nullopt};
+  std::optional<BoundKillRecord> lastBoundKill_{std::nullopt};
+
+  enum class BoundDisposition {
+    // Within the minimum observation interval
+    OBSERVING,
+    // The killed cgroup object no longer exists
+    REMOVED,
+    // No tasks and nothing charged
+    EMPTY_RELEASED,
+    // No tasks, but memory is still charged: release not shown
+    EMPTY_CHARGED,
+    // Tasks remain
+    POPULATED,
+    // Disposition could not be read
+    UNKNOWN,
+  };
+  static const char* toString(BoundDisposition disposition);
+  static bool settled(BoundDisposition disposition);
+  struct BoundObservation {
+    BoundDisposition disposition{BoundDisposition::UNKNOWN};
+    std::optional<int64_t> memCurrent;
+    std::string detail;
+  };
+  // Disposition of the cgroup object behind @param fd, whose path and id
+  // were @param path and @param id when it was killed.
+  static BoundObservation observeObject(
+      const Fs::DirFd* fd,
+      const CgroupPath& path,
+      CgroupContext::Id id);
+  BoundDisposition observeBoundKill();
+
+  /*
+   * Returns why no new victim may be selected now, or nullopt. Clears the
+   * last record once its tree is observed gone after the minimum interval.
+   */
+  std::optional<std::string> boundSelectionBlock(
+      OomdContext& ctx,
+      const std::vector<OomdContext::ConstCgroupContextRef>& candidates);
+
+  // Returns why @param target is not an eligible whole tree, or nullopt
+  // The validated admission when @param target is eligible as a whole,
+  // otherwise why it is not
+  std::variant<std::string, BoundKill::Admission> boundEligibility(
+      const CgroupContext& target);
+  std::optional<std::string> boundEligibilityRefusal(
+      const CgroupContext& target);
+
+  SystemMaybe<int> boundKillCgroup(
+      const CgroupContext& target,
+      const KillUuid& killUuid);
 
   struct ActivePrekillHook {
    public:

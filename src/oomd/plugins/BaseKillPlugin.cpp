@@ -19,7 +19,9 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #include <algorithm>
 #include <chrono>
@@ -40,6 +42,7 @@
 #include "oomd/include/CgroupPath.h"
 #include "oomd/include/CoreStats.h"
 #include "oomd/include/Types.h"
+#include "oomd/plugins/BoundCgroupKill.h"
 #include "oomd/util/Fs.h"
 #include "oomd/util/ScopeGuard.h"
 #include "oomd/util/Util.h"
@@ -71,6 +74,10 @@ static auto constexpr kOomdKillCompletionTrustedXattr = "trusted.oomd_kill";
 static auto constexpr kOomdKillCompletionUserXattr = "user.oomd_kill";
 static auto constexpr kOomdKillUuidTrustedXattr = "trusted.oomd_kill_uuid";
 static auto constexpr kOomdKillUuidUserXattr = "user.oomd_kill_uuid";
+// Set on a tree immediately before a bound kill and never removed afterwards,
+// so a restarted oomd still treats that tree as already acted on. Trusted
+// xattrs need CAP_SYS_ADMIN, so a workload cannot forge or clear the marker.
+static auto constexpr kOomdBoundKillTrustedXattr = "trusted.oomd_bound_kill";
 
 namespace Oomd {
 
@@ -97,8 +104,101 @@ int BaseKillPlugin::init(
   argParser_.addArgument("kernelkill", kernelKill_);
   argParser_.addArgument("reap_memory", reapMemory_);
   argParser_.addArgument("log_kmemalloc_prekill", logKmemallocPrekill_);
+  argParser_.addArgument("bound_cgroup_kill", boundCgroupKill_);
+  argParser_.addArgument("bound_admission_xattr", boundAdmissionXattr_);
+  argParser_.addArgumentCustom(
+      "dry_detectorgroups", dryDetectorGroups_, [](const std::string& str) {
+        std::unordered_set<std::string> groups;
+        for (const auto& tok : Util::split(str, ',')) {
+          groups.insert(tok);
+        }
+        if (groups.empty()) {
+          throw std::invalid_argument("empty detector group list");
+        }
+        return groups;
+      });
+  argParser_.addArgumentCustom(
+      "bound_detectorgroup_classes",
+      boundDetectorGroupClasses_,
+      [](const std::string& str) {
+        // <detector group>:<class>[,<detector group>:<class>...]. Group names
+        // may contain spaces but not ',' or ':'. Only a restricting class may
+        // be required; anything unknown fails the configuration.
+        std::unordered_map<std::string, BoundKill::WorkClass> classes;
+        for (const auto& tok : Util::split(str, ',')) {
+          const auto colon = tok.find(':');
+          if (colon == std::string::npos || colon == 0 ||
+              tok.find(':', colon + 1) != std::string::npos) {
+            throw std::invalid_argument(
+                "expected <detector group>:<class>, got '" + tok + "'");
+          }
+          auto workClass = BoundKill::parseWorkClass(tok.substr(colon + 1));
+          if (workClass != BoundKill::WorkClass::IO_PRODUCER) {
+            throw std::invalid_argument(
+                "unsupported class in '" + tok + "'; only io-producer");
+          }
+          if (!classes.emplace(tok.substr(0, colon), *workClass).second) {
+            throw std::invalid_argument("detector group mapped twice: " + tok);
+          }
+        }
+        if (classes.empty()) {
+          throw std::invalid_argument("empty detector group class list");
+        }
+        return classes;
+      });
+  argParser_.addArgumentCustom(
+      "bound_owner_uids", boundOwnerUids_, [](const std::string& str) {
+        std::unordered_set<uid_t> uids;
+        for (const auto& tok : Util::split(str, ',')) {
+          uids.insert(
+              static_cast<uid_t>(PluginArgParser::parseUnsignedInt(tok)));
+        }
+        if (uids.empty()) {
+          throw std::invalid_argument("empty owner list");
+        }
+        return uids;
+      });
 
   if (!argParser_.parse(args)) {
+    return 1;
+  }
+
+  if (boundCgroupKill_) {
+    // The bound mode kills one declared tree as a whole, without freezing,
+    // and stops the action chain after a kill. Refuse combinations that would
+    // freeze, split the tree or bypass the post-kill pause.
+    if (kernelKill_) {
+      OLOG << "bound_cgroup_kill is incompatible with kernelkill";
+      return 1;
+    }
+    if (recursive_) {
+      OLOG << "bound_cgroup_kill is incompatible with recursive";
+      return 1;
+    }
+    if (alwaysContinue_) {
+      OLOG << "bound_cgroup_kill is incompatible with always_continue";
+      return 1;
+    }
+    if (postActionDelay_ && *postActionDelay_ < kBoundMinObservation.count()) {
+      OLOG << "bound_cgroup_kill needs post_action_delay >= "
+           << kBoundMinObservation.count();
+      return 1;
+    }
+    // Eligibility needs an explicit, object-bound admission by the work's
+    // launcher; tree shape alone does not establish it. Only a trusted.*
+    // xattr, which needs CAP_SYS_ADMIN to write, cannot be forged by the
+    // workload.
+    if (!boundAdmissionXattr_.starts_with("trusted.") ||
+        boundAdmissionXattr_.size() == std::string("trusted.").size()) {
+      OLOG << "bound_cgroup_kill needs bound_admission_xattr=trusted.*";
+      return 1;
+    }
+    boundInitAt_ = boundNow();
+  } else if (
+      !boundOwnerUids_.empty() || !boundAdmissionXattr_.empty() ||
+      !boundDetectorGroupClasses_.empty()) {
+    OLOG << "bound_owner_uids, bound_admission_xattr and "
+            "bound_detectorgroup_classes need bound_cgroup_kill";
     return 1;
   }
 
@@ -106,8 +206,21 @@ int BaseKillPlugin::init(
   return 0;
 }
 
+void BaseKillPlugin::prerun(OomdContext& /* unused */) {
+  if (boundCgroupKill_ && lastBoundKill_) {
+    observeBoundKill();
+  }
+}
+
 Engine::PluginRet BaseKillPlugin::run(OomdContext& ctx) {
   KillResult ret;
+  const auto& detectorgroup = ctx.getActionContext().detectorgroup;
+  dryThisRun_ = dry_ || dryDetectorGroups_.contains(detectorgroup);
+  requiredClassThisRun_ = std::nullopt;
+  if (auto it = boundDetectorGroupClasses_.find(detectorgroup);
+      it != boundDetectorGroupClasses_.end()) {
+    requiredClassThisRun_ = *it;
+  }
 
   if (prekillHookState_) {
     ret = resumeFromPrekillHook(ctx);
@@ -245,9 +358,33 @@ BaseKillPlugin::KillResult BaseKillPlugin::tryToKillSomething(
     const std::vector<OomdContext::ConstCgroupContextRef>& initialCgroups) {
   std::vector<KillCandidate> nextBestOptionStack;
 
+  if (boundCgroupKill_) {
+    if (auto block = boundSelectionBlock(ctx, initialCgroups)) {
+      OLOG << "bound kill: no new victim for Ruleset="
+           << ctx.getActionContext().ruleset_name << ": " << *block;
+      return KillResult::FAILED;
+    }
+  }
+
+  // In bound mode only eligible trees are ranked: the ranking's thresholds
+  // derive from the candidate set, so an ineligible tree must not change
+  // which eligible tree is chosen.
+  std::vector<OomdContext::ConstCgroupContextRef> eligible;
+  if (boundCgroupKill_) {
+    for (const auto& cgroupCtx : initialCgroups) {
+      if (auto refusal = boundEligibilityRefusal(cgroupCtx.get())) {
+        OLOG << "bound kill: excluding "
+             << cgroupCtx.get().cgroup().relativePath() << ": " << *refusal;
+      } else {
+        eligible.push_back(cgroupCtx);
+      }
+    }
+  }
+  const auto& rankable = boundCgroupKill_ ? eligible : initialCgroups;
+
   auto sorted =
       std::make_shared<std::vector<OomdContext::ConstCgroupContextRef>>(
-          rankForKilling(ctx, initialCgroups));
+          rankForKilling(ctx, rankable));
   OomdContext::dump(*sorted, !debug_);
 
   // push the lowest ranked sibling onto the nextBestOptionStack first, so
@@ -341,6 +478,18 @@ BaseKillPlugin::KillResult BaseKillPlugin::resumeTryingToKillSomething(
       continue;
     }
 
+    if (boundCgroupKill_) {
+      // Recheck after ranking. Exclude, rather than split or widen, a tree
+      // that is no longer eligible as a whole; the next-ranked tree is then
+      // considered.
+      if (auto refusal = boundEligibilityRefusal(candidate.cgroupCtx.get())) {
+        OLOG << "bound kill: excluding "
+             << candidate.cgroupCtx.get().cgroup().relativePath() << ": "
+             << *refusal;
+        continue;
+      }
+    }
+
     ologKillTarget(ctx, candidate.cgroupCtx.get(), *candidate.peers);
 
     if (!pastPrekillHookTimeout(ctx)) {
@@ -411,7 +560,13 @@ BaseKillPlugin::KillResult BaseKillPlugin::resumeTryingToKillSomething(
         ? "All kill candidate cgroups are empty or have no reclaimable memory"
         : "No kill candidate cgroups";
     dumpKillInfo(
-        firstKillCandidate, actionContext, killUuid, false, dry_, errorMsg, {});
+        firstKillCandidate,
+        actionContext,
+        killUuid,
+        false,
+        dryThisRun_,
+        errorMsg,
+        {});
   }
 
   return KillResult::FAILED;
@@ -545,6 +700,15 @@ SystemMaybe<int> BaseKillPlugin::tryToKillCgroup(
   if (dry) {
     OLOG << "OOMD: In dry-run mode; would have tried to kill " << cgroupPath;
     return true;
+  }
+
+  if (boundCgroupKill_) {
+    // No process_mrelease: reaping reads numeric PIDs from cgroup.procs and
+    // opens them, and a PID reused after the kill would name an unrelated
+    // process. The kernel releases the killed tree's memory itself.
+    auto maybeKilled = boundKillCgroup(target, killUuid);
+    stats.totalDurMs = getMsSince(killStart);
+    return maybeKilled;
   }
 
   if (kernelKill_) {
@@ -760,8 +924,22 @@ bool BaseKillPlugin::tryToLogAndKillCgroup(
   auto& cgroupPath = target.cgroup().relativePath();
 
   KillCgroupStats stats;
-  auto maybeNrKilled = tryToKillCgroup(target, killUuid, dry_, stats);
+  auto maybeNrKilled = tryToKillCgroup(target, killUuid, dryThisRun_, stats);
   auto nrKilled = maybeNrKilled ? *maybeNrKilled : 0;
+
+  if (boundCgroupKill_ && !dryThisRun_ && nrKilled > 0 && boundActuated_) {
+    // A record whose fd or id is unavailable can never be observed settled,
+    // so it blocks further victims rather than being dropped.
+    auto fd = target.fd().openChildDir(".");
+    lastBoundKill_ = BoundKillRecord{
+        .fd = fd ? std::make_optional(std::move(*fd)) : std::nullopt,
+        .path = target.cgroup(),
+        .id = target.id().value_or(0),
+        .killUuid = killUuid,
+        .requestedAt = boundNow(),
+        .admission = std::move(*boundActuated_)};
+  }
+  boundActuated_ = std::nullopt;
 
   std::optional<std::string> errorMsg = std::nullopt;
   if (!maybeNrKilled) {
@@ -778,8 +956,8 @@ bool BaseKillPlugin::tryToLogAndKillCgroup(
         << target.current_usage().value_or(0) << " " << "ruleset:["
         << actionContext.ruleset_name << "] " << "detectorgroup:["
         << actionContext.detectorgroup << "] "
-        << "killer:" << (dry_ ? "(dry)" : "") << getName() << " v2";
-    if (!dry_) {
+        << "killer:" << (dryThisRun_ ? "(dry)" : "") << getName() << " v2";
+    if (!dryThisRun_) {
       Oomd::incrementStat(CoreStats::kKillsKey, 1);
     }
     OOMD_KMSG_LOG(oss.str(), "oomd kill");
@@ -801,8 +979,399 @@ bool BaseKillPlugin::tryToLogAndKillCgroup(
   }
 
   dumpKillInfo(
-      candidate, actionContext, killUuid, nrKilled, dry_, errorMsg, stats);
+      candidate,
+      actionContext,
+      killUuid,
+      nrKilled,
+      dryThisRun_,
+      errorMsg,
+      stats);
 
   return nrKilled > 0;
 }
+
+std::chrono::steady_clock::time_point BaseKillPlugin::boundNow() const {
+  return std::chrono::steady_clock::now();
+}
+
+uid_t BaseKillPlugin::boundCustodianUid() const {
+  return 0;
+}
+
+SystemMaybe<std::optional<std::string>> BaseKillPlugin::getBoundMarker(
+    const Fs::DirFd& dirfd) {
+  return Fs::getxattrAt(dirfd, kOomdBoundKillTrustedXattr);
+}
+
+SystemMaybe<Unit> BaseKillPlugin::setBoundMarker(
+    const Fs::DirFd& dirfd,
+    const std::string& killUuid) {
+  if (::fsetxattr(
+          dirfd.fd(),
+          kOomdBoundKillTrustedXattr,
+          killUuid.data(),
+          killUuid.size(),
+          XATTR_CREATE) != 0) {
+    return SYSTEM_ERROR(errno);
+  }
+  return noSystemError();
+}
+
+SystemMaybe<std::optional<std::string>> BaseKillPlugin::readAdmissionRecord(
+    const Fs::DirFd& dirfd) {
+  return Fs::getxattrAt(dirfd, boundAdmissionXattr_);
+}
+
+SystemMaybe<std::optional<std::string>> BaseKillPlugin::readInvocationId(
+    const Fs::DirFd& dirfd) {
+  // systemd's system manager sets both; a user manager may set neither.
+  for (const char* attr : {"trusted.invocation_id", "user.invocation_id"}) {
+    auto value = Fs::getxattrAt(dirfd, attr);
+    if (!value) {
+      return SYSTEM_ERROR(value.error());
+    }
+    if (value->has_value()) {
+      return value;
+    }
+  }
+  return std::optional<std::string>{};
+}
+
+SystemMaybe<Unit> BaseKillPlugin::clearBoundMarker(const Fs::DirFd& dirfd) {
+  if (::fremovexattr(dirfd.fd(), kOomdBoundKillTrustedXattr) != 0) {
+    return SYSTEM_ERROR(errno);
+  }
+  return noSystemError();
+}
+
+const char* BaseKillPlugin::toString(BoundDisposition disposition) {
+  switch (disposition) {
+    case BoundDisposition::OBSERVING:
+      return "observing";
+    case BoundDisposition::REMOVED:
+      return "cgroup removed";
+    case BoundDisposition::EMPTY_RELEASED:
+      return "tasks gone, nothing charged";
+    case BoundDisposition::EMPTY_CHARGED:
+      return "tasks gone, memory still charged";
+    case BoundDisposition::POPULATED:
+      return "still populated";
+    case BoundDisposition::UNKNOWN:
+      return "unknown";
+  }
+  __builtin_unreachable();
+}
+
+bool BaseKillPlugin::settled(BoundDisposition disposition) {
+  return disposition == BoundDisposition::REMOVED ||
+      disposition == BoundDisposition::EMPTY_RELEASED;
+}
+
+BaseKillPlugin::BoundObservation BaseKillPlugin::observeObject(
+    const Fs::DirFd* fd,
+    const CgroupPath& path,
+    CgroupContext::Id id) {
+  BoundObservation obs;
+  if (fd == nullptr || id == 0) {
+    obs.detail = "cgroup object identity unavailable";
+    return obs;
+  }
+  auto populated = Fs::readIsPopulatedAt(*fd);
+  if (populated) {
+    if (*populated) {
+      obs.disposition = BoundDisposition::POPULATED;
+    } else if (auto mem = Fs::readMemcurrentAt(*fd)) {
+      obs.memCurrent = *mem;
+      obs.disposition = *mem == 0 ? BoundDisposition::EMPTY_RELEASED
+                                  : BoundDisposition::EMPTY_CHARGED;
+    } else {
+      obs.detail =
+          std::string("memory.current unreadable: ") + mem.error().what();
+    }
+    return obs;
+  }
+
+  // A removed cgroup's control files vanish, so the read fails with ENOENT
+  // or ENODEV. Count it as removed only if the path also no longer names
+  // this object; any other failure leaves the disposition unknown.
+  const int err = populated.error().code().value();
+  if (err != ENOENT && err != ENODEV) {
+    obs.detail =
+        std::string("cgroup.events unreadable: ") + populated.error().what();
+    return obs;
+  }
+  struct ::stat buf;
+  if (::stat(path.absolutePath().c_str(), &buf) != 0) {
+    if (errno == ENOENT) {
+      obs.disposition = BoundDisposition::REMOVED;
+    } else {
+      obs.detail = "cannot stat " + path.absolutePath();
+    }
+  } else if (static_cast<uint64_t>(buf.st_ino) != id) {
+    obs.disposition = BoundDisposition::REMOVED;
+    obs.detail = "path now names a different cgroup";
+  } else {
+    obs.detail = "control files gone but path still names the object";
+  }
+  return obs;
+}
+
+BaseKillPlugin::BoundDisposition BaseKillPlugin::observeBoundKill() {
+  OCHECK(lastBoundKill_ != std::nullopt);
+  auto& record = *lastBoundKill_;
+  const auto elapsed = boundNow() - record.requestedAt;
+  const auto elapsedS =
+      std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
+
+  const auto obs =
+      observeObject(record.fd ? &*record.fd : nullptr, record.path, record.id);
+
+  std::ostringstream oss;
+  oss << std::setprecision(2) << std::fixed;
+  oss << "bound kill observation: uuid=" << record.killUuid
+      << " cgroup=" << record.path.relativePath() << " "
+      << BoundKill::describe(record.admission) << " elapsed=" << elapsedS
+      << "s disposition=" << toString(obs.disposition);
+  if (obs.memCurrent) {
+    oss << " memory.current=" << *obs.memCurrent;
+  }
+  if (!obs.detail.empty()) {
+    oss << " (" << obs.detail << ")";
+  }
+  // Host pressure is evidence only; admission stays with the detectors.
+  if (auto mem = Fs::readRootMempressure(Fs::PressureType::FULL)) {
+    oss << " host_memory_full_avg10=" << mem->sec_10;
+  } else {
+    oss << " host_memory_full_avg10=unknown";
+  }
+  if (auto io = Fs::readRootIopressure(Fs::PressureType::FULL)) {
+    oss << " host_io_full_avg10=" << io->sec_10;
+  } else {
+    oss << " host_io_full_avg10=unknown";
+  }
+  OLOG << oss.str();
+
+  if (!settled(obs.disposition) && elapsed >= kBoundUnresolvedReport &&
+      !record.unresolvedReported) {
+    OLOG << "bound kill unresolved: uuid=" << record.killUuid
+         << " cgroup=" << record.path.relativePath() << " "
+         << BoundKill::describe(record.admission) << " is "
+         << toString(obs.disposition) << " " << elapsedS
+         << "s after the kill request; the kill is not retried and no other"
+         << " victim is selected until it is removed or released";
+    record.unresolvedReported = true;
+  }
+
+  if (elapsed < kBoundMinObservation && settled(obs.disposition)) {
+    return BoundDisposition::OBSERVING;
+  }
+  return obs.disposition;
+}
+
+std::optional<std::string> BaseKillPlugin::boundSelectionBlock(
+    OomdContext& /* unused */,
+    const std::vector<OomdContext::ConstCgroupContextRef>& candidates) {
+  if (boundNow() - boundInitAt_ < kBoundMinObservation) {
+    return std::string("started less than ") +
+        std::to_string(kBoundMinObservation.count()) +
+        "s ago; a kill by a previous oomd may still be under observation";
+  }
+
+  if (lastBoundKill_) {
+    const auto disposition = observeBoundKill();
+    if (!settled(disposition)) {
+      return std::string("previous kill ") + lastBoundKill_->killUuid + " of " +
+          lastBoundKill_->path.relativePath() + " is " + toString(disposition);
+    }
+    OLOG << "bound kill settled: uuid=" << lastBoundKill_->killUuid
+         << " cgroup=" << lastBoundKill_->path.relativePath() << " "
+         << BoundKill::describe(lastBoundKill_->admission) << ": "
+         << toString(disposition);
+    lastBoundKill_ = std::nullopt;
+  }
+
+  // A marked tree was killed earlier, possibly by a previous oomd process. It
+  // blocks new victims until settled, exactly like the in-memory record.
+  for (const CgroupContext& candidate : candidates) {
+    auto marker = getBoundMarker(candidate.fd());
+    if (!marker) {
+      return "cannot read bound-kill marker on " +
+          candidate.cgroup().relativePath() + ": " + marker.error().what();
+    }
+    if (!marker->has_value()) {
+      continue;
+    }
+    const auto obs = observeObject(
+        &candidate.fd(), candidate.cgroup(), candidate.id().value_or(0));
+    if (!settled(obs.disposition)) {
+      // Name the interrupted work while its admission is still readable.
+      std::string who = "admission unreadable";
+      if (auto record = readAdmissionRecord(candidate.fd());
+          record && record->has_value()) {
+        if (auto admission = BoundKill::parseAdmission(**record)) {
+          who = BoundKill::describe(*admission);
+        }
+      }
+      return "previously killed " + candidate.cgroup().relativePath() +
+          " (uuid " + **marker + ", " + who + ") is " +
+          toString(obs.disposition);
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> BaseKillPlugin::boundEligibilityRefusal(
+    const CgroupContext& target) {
+  auto verdict = boundEligibility(target);
+  if (auto* refusal = std::get_if<std::string>(&verdict)) {
+    return std::move(*refusal);
+  }
+  return std::nullopt;
+}
+
+std::variant<std::string, BoundKill::Admission>
+BaseKillPlugin::boundEligibility(const CgroupContext& target) {
+  const auto& parts = target.cgroup().relativePathParts();
+  const std::string leaf = parts.empty() ? std::string() : parts.back();
+  const auto report = BoundKill::inspectTree(target.fd(), leaf);
+  if (report.verdict != BoundKill::TreeVerdict::ELIGIBLE) {
+    return std::string(BoundKill::toString(report.verdict)) + " (" +
+        report.detail + ")";
+  }
+  auto id = target.id();
+  if (!id || *id != report.rootId) {
+    return "cgroup object identity changed";
+  }
+  // Membership is fixed only when the workload cannot change the tree: a
+  // cgroup its tasks' uid can write (a delegated scope) may gain child
+  // groups or member tasks after this inspection. A non-delegated scope
+  // owned by the custodian (root) cannot be subdivided or entered by
+  // unprivileged tasks, and its tasks cannot leave it.
+  if (report.rootOwner != boundCustodianUid()) {
+    return "not custodian-owned: cgroup owner uid " +
+        std::to_string(report.rootOwner) +
+        " could change its membership after inspection";
+  }
+  if (report.cgroupCount != 1) {
+    return "has " + std::to_string(report.cgroupCount - 1) +
+        " child cgroup(s); only an undivided scope is eligible";
+  }
+  auto record = readAdmissionRecord(target.fd());
+  if (!record) {
+    return std::string("cannot read admission record: ") +
+        record.error().what();
+  }
+  if (!record->has_value()) {
+    return "not admitted (no " + boundAdmissionXattr_ + ")";
+  }
+  auto admission = BoundKill::parseAdmission(**record);
+  if (!admission) {
+    return "malformed admission record";
+  }
+  if (admission->cgroupId != report.rootId) {
+    return "admission is for cgroup object " +
+        std::to_string(admission->cgroupId) + ", not " +
+        std::to_string(report.rootId);
+  }
+  if (!boundOwnerUids_.empty() && !boundOwnerUids_.contains(admission->uid)) {
+    return "admitted task uid " + std::to_string(admission->uid) +
+        " is not an eligible workload owner";
+  }
+  if (requiredClassThisRun_ &&
+      admission->workClass != requiredClassThisRun_->second) {
+    return std::string("class ") + BoundKill::toString(admission->workClass) +
+        " is not eligible for detector group '" +
+        requiredClassThisRun_->first + "', which needs " +
+        BoundKill::toString(requiredClassThisRun_->second);
+  }
+  // The manager's own record of the running invocation; only the
+  // custodian can write it on a custodian-owned cgroup.
+  auto invocation = readInvocationId(target.fd());
+  if (!invocation) {
+    return std::string("cannot read invocation id: ") +
+        invocation.error().what();
+  }
+  if (!invocation->has_value()) {
+    return std::string("no manager invocation id on the unit cgroup");
+  }
+  if (**invocation != admission->invocation) {
+    return "unit invocation " + **invocation + " is not the admitted " +
+        admission->invocation;
+  }
+  auto marker = getBoundMarker(target.fd());
+  if (!marker) {
+    return std::string("cannot read bound-kill marker: ") +
+        marker.error().what();
+  }
+  if (marker->has_value()) {
+    return "already killed (uuid " + **marker + ")";
+  }
+  return std::move(*admission);
+}
+
+SystemMaybe<int> BaseKillPlugin::boundKillCgroup(
+    const CgroupContext& target,
+    const KillUuid& killUuid) {
+  const std::string& cgroupPath = target.cgroup().absolutePath();
+
+  // The selection gate clears a settled record, so any record left here is
+  // a kill whose disposition is not established. This also covers paths
+  // that resume a kill cycle without passing the selection gate.
+  if (lastBoundKill_) {
+    return SYSTEM_ERROR(
+        EBUSY,
+        "bound kill refused: previous kill ",
+        lastBoundKill_->killUuid,
+        " is not settled");
+  }
+
+  // Revalidate the whole binding through the descriptor opened at selection,
+  // immediately before acting. A path or PID reused by other work cannot be
+  // reached from this descriptor.
+  auto verdict = boundEligibility(target);
+  if (auto* refusal = std::get_if<std::string>(&verdict)) {
+    return SYSTEM_ERROR(EPERM, "bound kill refused: ", *refusal);
+  }
+  const auto& admission = std::get<BoundKill::Admission>(verdict);
+  auto populated = Fs::readIsPopulatedAt(target.fd());
+  if (!populated) {
+    return SYSTEM_ERROR(
+        populated.error(), "bound kill refused: population unknown");
+  }
+  if (!*populated) {
+    return 0;
+  }
+  if (dumpMemoryStat(target)) {
+    OLOG << "Failed to open " << cgroupPath << "/memory.stat";
+  }
+  auto procsBeforeKill = Fs::readPidsCurrentAt(target.fd());
+
+  if (auto marked = setBoundMarker(target.fd(), killUuid); !marked) {
+    return SYSTEM_ERROR(
+        marked.error(), "bound kill refused: cannot record kill marker");
+  }
+
+  OLOG << "bound kill: writing cgroup.kill for " << cgroupPath
+       << " uuid=" << killUuid << " " << BoundKill::describe(admission)
+       << " (no freeze, no per-PID signals)";
+  boundActuated_ = admission;
+  if (auto killed = Fs::writeKillAt(target.fd()); !killed) {
+    // The kernel rejects a cgroup.kill write before signalling any task, so a
+    // failed write had no effect; withdraw the marker so the tree is not
+    // mistaken for one already acted on.
+    boundActuated_ = std::nullopt;
+    if (auto cleared = clearBoundMarker(target.fd()); !cleared) {
+      OLOG << "bound kill: could not withdraw marker on " << cgroupPath << ": "
+           << cleared.error().what();
+    }
+    return SYSTEM_ERROR(killed.error(), "bound kill: cgroup.kill write failed");
+  }
+
+  if (!procsBeforeKill || *procsBeforeKill <= 0) {
+    // Placeholder when the task count is unavailable
+    return 1;
+  }
+  return static_cast<int>(*procsBeforeKill);
+}
+
 } // namespace Oomd

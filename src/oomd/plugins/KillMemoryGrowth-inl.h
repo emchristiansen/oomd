@@ -64,6 +64,7 @@ int KillMemoryGrowth<Base>::init(
 
 template <typename Base>
 void KillMemoryGrowth<Base>::prerun(OomdContext& ctx) {
+  Base::prerun(ctx);
   // Make sure temporal counters be available when run() is invoked
   Base::prerunOnCgroups(
       ctx, [](const auto& cgroup_ctx) { cgroup_ctx.average_usage(); });

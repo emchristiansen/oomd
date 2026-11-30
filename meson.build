@@ -43,6 +43,7 @@ srcs = files('''
     src/oomd/include/Assert.cpp
     src/oomd/include/CgroupPath.cpp
     src/oomd/plugins/BaseKillPlugin.cpp
+    src/oomd/plugins/BoundCgroupKill.cpp
     src/oomd/plugins/ContinuePlugin.cpp
     src/oomd/plugins/StopPlugin.cpp
     src/oomd/plugins/DummyPrekillHook.cpp
@@ -157,6 +158,7 @@ core_tests = [
   ['compiler', files('src/oomd/config/ConfigCompilerTest.cpp')],
   ['ruleset',  files('src/oomd/engine/RulesetTest.cpp')],
   ['plugin',   files('src/oomd/plugins/CorePluginsTest.cpp')],
+  ['bound_kill', files('src/oomd/plugins/BoundCgroupKillTest.cpp')],
   ['swap_above_memory_max', files('src/oomd/plugins/SwapAboveMemoryMaxTest.cpp')],
   ['xattr_glob', files('src/oomd/plugins/XattrGlobTest.cpp')],
   ['xattr_value_matcher', files('src/oomd/plugins/XattrValueMatcherTest.cpp')],
