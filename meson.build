@@ -159,6 +159,7 @@ core_tests = [
   ['ruleset',  files('src/oomd/engine/RulesetTest.cpp')],
   ['plugin',   files('src/oomd/plugins/CorePluginsTest.cpp')],
   ['bound_kill', files('src/oomd/plugins/BoundCgroupKillTest.cpp')],
+  ['pressure_above_sample_gap', files('src/oomd/plugins/PressureAboveSampleGapTest.cpp')],
   ['swap_above_memory_max', files('src/oomd/plugins/SwapAboveMemoryMaxTest.cpp')],
   ['xattr_glob', files('src/oomd/plugins/XattrGlobTest.cpp')],
   ['xattr_value_matcher', files('src/oomd/plugins/XattrValueMatcherTest.cpp')],

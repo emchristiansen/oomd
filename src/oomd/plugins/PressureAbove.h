@@ -18,6 +18,7 @@
 #pragma once
 
 #include <chrono>
+#include <optional>
 #include <unordered_set>
 
 #include "oomd/engine/BasePlugin.h"
@@ -38,6 +39,12 @@ class PressureAbove : public Oomd::Engine::BasePlugin {
 
   ~PressureAbove() = default;
 
+ protected:
+  // Override points for tests to control the clocks
+  virtual std::chrono::steady_clock::time_point steadyNow() const;
+  // CLOCK_BOOTTIME, which also advances while the host is suspended
+  virtual std::chrono::nanoseconds boottimeNow() const;
+
  private:
   std::unordered_set<CgroupPath> cgroups_;
   std::unordered_set<CgroupPath> ruleset_cgroups_;
@@ -45,9 +52,12 @@ class PressureAbove : public Oomd::Engine::BasePlugin {
   // Initialized to bogus values; init() will crash oomd if non-0 return
   int threshold_;
   int duration_;
+  // 0 keeps upstream behaviour: any gap between samples is bridged
+  int max_sample_gap_{0};
 
   ResourcePressure last_pressure_{100, 100, 100};
   std::chrono::steady_clock::time_point hit_thres_at_{};
+  std::optional<std::chrono::nanoseconds> last_sample_boottime_{};
 };
 
 } // namespace Oomd

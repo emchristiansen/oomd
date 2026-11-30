@@ -17,6 +17,8 @@
 
 #include "oomd/plugins/PressureAbove.h"
 
+#include <time.h>
+
 #include <iomanip>
 #include <string>
 
@@ -45,6 +47,8 @@ int PressureAbove::init(
   argParser_.addArgument("resource", resource_, true);
   argParser_.addArgument("threshold", threshold_, true);
   argParser_.addArgument("duration", duration_, true);
+  argParser_.addArgumentCustom(
+      "max_sample_gap", max_sample_gap_, PluginArgParser::parseUnsignedInt);
 
   if (!argParser_.parse(args)) {
     return 1;
@@ -54,23 +58,44 @@ int PressureAbove::init(
   return 0;
 }
 
+std::chrono::steady_clock::time_point PressureAbove::steadyNow() const {
+  return std::chrono::steady_clock::now();
+}
+
+std::chrono::nanoseconds PressureAbove::boottimeNow() const {
+  struct timespec ts;
+  if (::clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
+    // Without a boot clock the gap is unknown; report a time so far ahead
+    // that any configured gap bound restarts the window.
+    return std::chrono::nanoseconds::max();
+  }
+  return std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec);
+}
+
 Engine::PluginRet PressureAbove::run(OomdContext& ctx) {
   using std::chrono::steady_clock;
 
   ResourcePressure current_pressure;
   int64_t current_memory_usage = 0;
+  bool unreadable = false;
 
   for (const CgroupContext& cgroup_ctx :
        ctx.addToCacheAndGet(cgroups_, ruleset_cgroups_)) {
     ResourcePressure rp;
+    std::optional<ResourcePressure> sample;
     switch (resource_) {
       case ResourceType::IO:
-        rp = cgroup_ctx.io_pressure().value_or(rp);
+        sample = cgroup_ctx.io_pressure();
         break;
       case ResourceType::MEMORY:
-        rp = cgroup_ctx.mem_pressure().value_or(rp);
+        sample = cgroup_ctx.mem_pressure();
         break;
         // No default to catch new additions in ResourceType
+    }
+    if (sample) {
+      rp = *sample;
+    } else {
+      unreadable = true;
     }
 
     // Do a weighted comparison (we care more about 10s, then 60s, then 300s)
@@ -86,7 +111,32 @@ Engine::PluginRet PressureAbove::run(OomdContext& ctx) {
     last_pressure_ = current_pressure;
   };
 
-  const auto now = steady_clock::now();
+  const auto now = steadyNow();
+
+  if (max_sample_gap_ > 0) {
+    // A sustained-pressure window must be observed continuously. An
+    // unreadable sample, or a gap longer than max_sample_gap_ (including a
+    // suspend), leaves the interval unknown, so the window restarts.
+    const auto boottime = boottimeNow();
+    const auto previous = last_sample_boottime_;
+    last_sample_boottime_ = boottime;
+    if (unreadable) {
+      if (hit_thres_at_ != steady_clock::time_point()) {
+        OLOG << "pressure sample unreadable; restarting the sustained window";
+      }
+      hit_thres_at_ = steady_clock::time_point();
+      return Engine::PluginRet::STOP;
+    }
+    if (previous &&
+        (boottime == std::chrono::nanoseconds::max() ||
+         boottime - *previous > std::chrono::seconds(max_sample_gap_))) {
+      if (hit_thres_at_ != steady_clock::time_point()) {
+        OLOG << "pressure sample gap exceeds " << max_sample_gap_
+             << "s; restarting the sustained window";
+      }
+      hit_thres_at_ = steady_clock::time_point();
+    }
+  }
 
   // Check if the 10s pressure is above threshold_ for duration_
   if (current_pressure.sec_10 > threshold_) {

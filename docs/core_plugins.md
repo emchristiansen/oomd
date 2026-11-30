@@ -107,6 +107,7 @@ If `threshold_anon` is specified, CONTINUE if anonymous memory usage >
     resource
     threshold
     duration
+    max_sample_gap=0 (optional)
 
 ### Description
 
@@ -117,6 +118,13 @@ If `threshold_anon` is specified, CONTINUE if anonymous memory usage >
 
 CONTINUE if 10s pressure > `threshold` longer than `duration` STOP
 otherwise.
+
+When `max_sample_gap` is positive, the pressure must be observed throughout
+`duration`. If no sample was taken for longer than `max_sample_gap` seconds,
+including while the host was suspended, the plugin restarts the duration. If a
+pressure file cannot be read, the plugin returns STOP and restarts the
+duration. With the default of 0, such gaps are bridged and an unreadable file
+counts as zero pressure.
 
 ## memory_reclaim
 
