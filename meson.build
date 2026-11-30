@@ -1,7 +1,7 @@
 # Copyright (C) 2018-present, Meta Platforms, Inc. and affiliates
 
 project('oomd', 'cpp',
-  version : 'v0.5.0',
+  version : 'v0.5.0-5692370b',
   meson_version : '>= 0.57.0',
   license : 'GPL2',
   default_options : ['stdsplit=false', 'cpp_std=c++20'])
