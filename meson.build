@@ -110,6 +110,14 @@ executable('oomd',
            dependencies : deps,
            install: true,
            link_whole : oomd_lib)
+executable('oomd-relief-run',
+           files('src/oomd/tools/ReliefRun.cpp',
+                 'src/oomd/tools/ReliefRunLib.cpp'),
+           include_directories : inc,
+           cpp_args : cpp_args,
+           dependencies : deps,
+           install: true,
+           link_with : oomd_lib)
 
 prefixdir = get_option('prefix')
 bindir = join_paths(prefixdir, get_option('bindir'))
@@ -160,6 +168,8 @@ core_tests = [
   ['plugin',   files('src/oomd/plugins/CorePluginsTest.cpp')],
   ['bound_kill', files('src/oomd/plugins/BoundCgroupKillTest.cpp')],
   ['pressure_above_sample_gap', files('src/oomd/plugins/PressureAboveSampleGapTest.cpp')],
+  ['relief_run', files('src/oomd/tools/ReliefRunTest.cpp',
+                      'src/oomd/tools/ReliefRunLib.cpp')],
   ['swap_above_memory_max', files('src/oomd/plugins/SwapAboveMemoryMaxTest.cpp')],
   ['xattr_glob', files('src/oomd/plugins/XattrGlobTest.cpp')],
   ['xattr_value_matcher', files('src/oomd/plugins/XattrValueMatcherTest.cpp')],
